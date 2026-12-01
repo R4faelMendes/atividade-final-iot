@@ -11,9 +11,14 @@ const int LDR_PIN = 34;
 AdafruitIO_WiFi io(IO_USERNAME, IO_KEY, WIFI_SSID, WIFI_PASS);
 AdafruitIO_Feed *feedEstadoLed = io.feed("estadoled");
 AdafruitIO_Feed *feedLuminosidade = io.feed("luminosidade");
+AdafruitIO_Feed *feedModoAutomatico = io.feed("modoautomatico");
+AdafruitIO_Feed *feedLimiteLuz = io.feed("limiteluz");
 
-// Estado compartilhado do LED
+// Estado compartilhado do LED e do modo automático
 bool estadoLed = false;
+bool modoAutomatico = false;
+int limiteLuz = 50;
+const int HISTERESE_LUZ = 5;
 
 // Controle de debounce do botão
 int ultimaLeituraBotao = HIGH;
@@ -28,8 +33,11 @@ int luminosidadeAnterior = -1;
 
 // Protótipos das funções
 void handleEstadoLed(AdafruitIO_Data *data);
+void handleModoAutomatico(AdafruitIO_Data *data);
+void handleLimiteLuz(AdafruitIO_Data *data);
 void atualizarLed();
 void publicarEstadoLed();
+void aplicarModoAutomatico(int luminosidadeAtual);
 void verificarBotao();
 int lerLuminosidadePercentual();
 
@@ -45,8 +53,10 @@ void setup()
     analogReadResolution(12);
     pinMode(LDR_PIN, INPUT);
 
-    // Registra a callback que recebe comandos remotos
+    // Registra as callbacks que recebem comandos remotos
     feedEstadoLed->onMessage(handleEstadoLed);
+    feedModoAutomatico->onMessage(handleModoAutomatico);
+    feedLimiteLuz->onMessage(handleLimiteLuz);
 
     Serial.println("Conectando ao Adafruit IO...");
     io.connect();
@@ -60,8 +70,10 @@ void setup()
     Serial.println();
     Serial.println(io.statusText());
 
-    // Recupera o último estado armazenado no feed
+    // Recupera os últimos estados armazenados nos feeds
     feedEstadoLed->get();
+    feedModoAutomatico->get();
+    feedLimiteLuz->get();
 }
 
 void loop()
@@ -88,12 +100,23 @@ void loop()
                 luminosidadeAnterior = luminosidadeAtual;
             }
         }
+
+        if (modoAutomatico)
+        {
+            aplicarModoAutomatico(luminosidadeAtual);
+        }
     }
 }
 
 // Callback: recebe um comando publicado no feed estadoled
 void handleEstadoLed(AdafruitIO_Data *data)
 {
+    if (modoAutomatico)
+    {
+        Serial.println("Modo automático ativo: comando manual ignorado.");
+        return;
+    }
+
     String valorRecebido = data->toString();
     valorRecebido.trim();
     valorRecebido.toLowerCase();
@@ -116,6 +139,66 @@ void handleEstadoLed(AdafruitIO_Data *data)
     atualizarLed();
     Serial.print("Estado recebido: ");
     Serial.println(valorRecebido);
+}
+
+// Callback: ativa ou desativa o modo automático
+void handleModoAutomatico(AdafruitIO_Data *data)
+{
+    String valorRecebido = data->toString();
+    valorRecebido.trim();
+    valorRecebido.toLowerCase();
+
+    if (valorRecebido == "true")
+    {
+        modoAutomatico = true;
+        Serial.println("Modo automático ativado.");
+        if (luminosidadeAnterior >= 0)
+        {
+            aplicarModoAutomatico(luminosidadeAnterior);
+        }
+    }
+    else if (valorRecebido == "false")
+    {
+        modoAutomatico = false;
+        Serial.println("Modo automático desativado (modo manual).");
+    }
+}
+
+// Callback: atualiza o limite de luminosidade (0 a 100)
+void handleLimiteLuz(AdafruitIO_Data *data)
+{
+    int novoLimite = constrain(data->toInt(), 0, 100);
+    limiteLuz = novoLimite;
+    Serial.print("Limite de luz atualizado para: ");
+    Serial.print(limiteLuz);
+    Serial.println("%");
+
+    if (modoAutomatico && luminosidadeAnterior >= 0)
+    {
+        aplicarModoAutomatico(luminosidadeAnterior);
+    }
+}
+
+void aplicarModoAutomatico(int luminosidadeAtual)
+{
+    bool novoEstado = estadoLed;
+
+    // Liga abaixo do limite; desliga ao atingir limite + histerese (evita oscilações)
+    if (!estadoLed && luminosidadeAtual < limiteLuz)
+    {
+        novoEstado = true;
+    }
+    else if (estadoLed && luminosidadeAtual >= min(100, limiteLuz + HISTERESE_LUZ))
+    {
+        novoEstado = false;
+    }
+
+    if (novoEstado != estadoLed)
+    {
+        estadoLed = novoEstado;
+        atualizarLed();
+        publicarEstadoLed();
+    }
 }
 
 void atualizarLed()
@@ -160,6 +243,11 @@ void verificarBotao()
             // INPUT_PULLUP: LOW indica pressionamento
             if (estadoBotaoEstavel == LOW)
             {
+                if (modoAutomatico)
+                {
+                    Serial.println("Modo automático ativo: botão físico ignorado.");
+                    return;
+                }
                 estadoLed = !estadoLed;
                 atualizarLed();
                 publicarEstadoLed();
